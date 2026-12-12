@@ -6,22 +6,24 @@
 // 작성일 : 2026-05-25 ~ 2026-06-15
 
 #include "Common.h"
+#include "Accounts.h"
+#include "DataFile.h"
 #include <stdarg.h>
+
+#define CRIME_FILE "data/CrimeStats.csv"
+#define POLICE_FILE "data/PoliceStats.csv"
+#define STATION_FILE "data/PoliceStations.csv"
+#define MAX_STATIONS 4096
+#define STATION_DISPLAY_LIMIT 12
 
 // [지역 헤더 구조체] CrimeStats.csv의 지역명 헤더 한 칸을 저장하는 역할
 typedef struct {
     char regionName[REGION_SIZE];     // 범죄 통계 CSV에 있는 지역명
 } RegionHeader;
 
-// [사용자 연결 노드] 사용자 계정 정보를 연결 리스트 형태로 이어 주는 역할
-typedef struct UserNode {
-    UserInfo info;             // 사용자 아이디, 비밀번호, 나이, 지역 정보
-    struct UserNode* next;     // 다음 사용자 노드 주소
-} UserNode;
-
 // [범죄 순위 항목] 특정 지역의 범죄 유형명과 발생 건수를 순위 계산용으로 저장함
 typedef struct {
-    char name[REGION_SIZE * 2];     // 범죄 대분류와 소분류를 합친 이름
+    char name[REGION_SIZE * 2 + 2]; // 두 범죄명과 그 사이 구분자
     int count;                      // 해당 범죄의 발생 건수
 } CrimeRank;
 
@@ -41,10 +43,18 @@ typedef struct {
 // [경찰 요약 정보] 선택한 도/시의 경찰관 수와 담당 인구 계산값을 저장함
 typedef struct {
     char name[REGION_SIZE];     // 도/시 공식 지역명
-    int officerCount;           // 해당 도/시의 경찰관 수
-    int population;             // 해당 도/시의 담당 인구수
-    int popPerOfficer;          // 경찰관 1인당 담당 인구수
+    long long officerCount;     // 해당 도/시의 경찰관 수
+    long long population;       // 해당 도/시의 담당 인구수
+    double popPerOfficer;       // 경찰관 1인당 담당 인구수
 } PoliceSummary;
+
+typedef struct {
+    int provinceIndex;
+    char precinct[REGION_SIZE];
+    char name[REGION_SIZE];
+    char kind[16];
+    char address[REGION_SIZE * 2];
+} PoliceStation;
 
 // [도시 매핑 배열] 클라이언트 메뉴 번호와 CSV 지역명을 연결해 주는 기준표 역할
 static const ProvinceInfo gProvinces[] = {
@@ -55,22 +65,22 @@ static const ProvinceInfo gProvinces[] = {
     {"광주", "광주광역시", "광주"},
     {"대전", "대전광역시", "대전"},
     {"울산", "울산광역시", "울산"},
-    {"세종", "세종자치시", "세종"},
+    {"세종", "세종특별자치시", "세종"},
     {"경기", "경기도", "경기도"},
-    {"강원", "강원도", "강원도"},
+    {"강원", "강원특별자치도", "강원도"},
     {"충북", "충청북도", "충북"},
     {"충남", "충청남도", "충남"},
-    {"전북", "전라북도", "전북"},
+    {"전북", "전북특별자치도", "전북"},
     {"전남", "전라남도", "전남"},
     {"경북", "경상북도", "경북"},
     {"경남", "경상남도", "경남"},
     {"제주", "제주특별자치도", "제주"}
 };
+#define PROVINCE_COUNT ((int)(sizeof(gProvinces) / sizeof(gProvinces[0])))
 
 // [접속자 목록] 현재 서버에 연결된 클라이언트들을 연결 리스트로 저장함
 static ClientNode* gClients = NULL;
-// [사용자 목록] users.txt에서 읽은 계정 정보를 메모리 연결 리스트로 저장함
-static UserNode* gUsers = NULL;
+static int gClientCount;
 // [범죄 통계 목록] CrimeStats.csv의 범죄 유형별 통계 행을 연결 리스트로 저장함
 static CrimeNode* gCrimes = NULL;
 // [경찰 통계 목록] PoliceStats.csv의 지역별 경찰 인프라 정보를 연결 리스트로 저장함
@@ -79,6 +89,9 @@ static PoliceNode* gPolice = NULL;
 static RegionHeader gRegions[MAX_REGIONS];
 // [범죄 지역 개수] CSV에서 실제로 읽어 온 지역 수를 저장함
 static int gRegionCount = 0;
+static int gDomesticRegionCount;
+static PoliceStation gStations[MAX_STATIONS];
+static int gStationCount;
 // [공유 자원 잠금] 여러 스레드가 클라이언트 목록을 동시에 바꾸지 못하게 보호함
 static HANDLE gMutex;
 // [전국 범죄 평균] 지역별 총 범죄 발생 건수의 전국 평균값을 저장함
@@ -88,18 +101,10 @@ static double gNationalAvgPeoplePerOfficer = 0.0;
 
 // [접속 처리 선언] 클라이언트 스레드 실행과 패킷 분기 처리를 미리 선언함
 static unsigned WINAPI ClientHandler(void* arg);
-static void HandleClientRequest(SOCKET sock, PacketHeader hdr, char* payload);
-// [텍스트 정리 선언] 개행 제거, 공백 정리, 인코딩 변환, 파일 한 줄 읽기를 미리 선언함
-static void TrimNewline(char* str);
-static void CleanText(char* str);
-static int ConvertBytesToUtf8(const char* src, char* out, int outSize);
-static int ReadTextLine(FILE* fp, char* out, int outSize);
-// [계정 관리 선언] 사용자 계정 로드, 신규 저장, 아이디 검색을 미리 선언함
-static int LoadUserDatabase(void);
-static int AppendUserToFile(const UserInfo* user);
-static UserNode* FindUserById(const char* id);
+static void HandleClientRequest(ClientNode* client, PacketHeader hdr, char* payload);
+static void RemoveClient(ClientNode* client);
 // [통계 준비 선언] CSV 적재, 전국 평균 계산, 데이터 검증을 미리 선언함
-static int ParseCSVFiles(void);
+static int LoadStatistics(void);
 static void CalculateAverages(void);
 static int ValidateLoadedData(void);
 // [순위 지역 선언] 범죄 순위 정렬과 지역 선택값 변환에 필요한 함수를 미리 선언함
@@ -107,7 +112,7 @@ static void SortCrimeRanks(CrimeRank* list, int count);
 static void HeapPush(CrimeMaxHeap* heap, const CrimeRank* item);
 static int HeapPop(CrimeMaxHeap* heap, CrimeRank* out);
 static int RegionBelongsToProvince(int regionIndex, int provinceIndex);
-static int ResolveRegionSelection(const char* payload);
+static int ResolveRegionSelection(char* payload);
 static int ResolveCityIndex(int provinceIndex, int cityNumber);
 static long long GetRegionCrimeTotal(int regionIndex);
 static int GetPoliceSummaryByProvince(int provinceIndex, PoliceSummary* out);
@@ -117,6 +122,7 @@ static void BuildProvinceList(char* out, int outSize);
 static void BuildCityList(int provinceIndex, char* out, int outSize);
 static void BuildCrimeAndSafety(int regionIndex, char* out, int outSize);
 static void BuildPoliceAndResponse(int provinceIndex, char* out, int outSize);
+static void BuildStationList(int provinceIndex, const char* keyword, char* out, int outSize);
 static void BuildRiskAndGuide(int regionIndex, char* out, int outSize);
 static const char* GetCrimeGuide(const char* crimeName);
 static void AppendText(char* out, int outSize, int* used, const char* text);
@@ -127,7 +133,7 @@ static void SendError(SOCKET sock, const char* text);
 static void CleanupResources(void);
 
 // [서버 시작 함수] 데이터 로드 후 서버 소켓을 열고 클라이언트 접속을 계속 받는 함수
-int main(void) {
+int main(int argc, char** argv) {
     WSADATA wsaData;
     SOCKET servSock;
     SOCKADDR_IN servAdr;
@@ -135,19 +141,29 @@ int main(void) {
     // [콘솔 인코딩 설정] 서버 콘솔에서 한글 로그가 깨지지 않도록 UTF-8을 적용함
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc != 1 && (argc != 3 || strcmp(argv[1], "--import-users") != 0)) {
+        fprintf(stderr, "사용법: Server.exe [--import-users 파일경로]\n");
+        return 1;
+    }
+
+    if (OpenAccounts("accounts.sqlite3") != 0) {
+        fprintf(stderr, "[오류] accounts.sqlite3 또는 Windows 암호화 기능을 열 수 없습니다.\n");
+        return 1;
+    }
+    if (argc == 3) {
+        int result = ImportLegacyAccounts(argv[2]);
+        CloseAccounts();
+        return result != 0;
+    }
 
     printf("==================================================\n");
     printf("      치안 통계 분석 서버를 시작합니다.\n");
     printf("==================================================\n");
 
     gMutex = CreateMutex(NULL, FALSE, NULL);
-    if (!gMutex) return 1;
-
-    if (LoadUserDatabase() != 0) {
-        printf("[경고] users.txt를 만들거나 읽지 못했습니다.\n");
-    }
-    if (ParseCSVFiles() != 0) {
-        printf("[오류] CrimeStats.csv 또는 PoliceStats.csv 로드 실패\n");
+    if (!gMutex || LoadStatistics() != 0) {
+        CleanupResources();
         return 1;
     }
     CalculateAverages();
@@ -159,6 +175,7 @@ int main(void) {
 
     if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
         printf("[오류] WSAStartup 실패\n");
+        CleanupResources();
         return 1;
     }
 
@@ -166,299 +183,247 @@ int main(void) {
     if (servSock == INVALID_SOCKET) {
         printf("[오류] 서버 소켓 생성 실패\n");
         WSACleanup();
+        CleanupResources();
         return 1;
     }
 
     memset(&servAdr, 0, sizeof(servAdr));
     servAdr.sin_family = AF_INET;
-    servAdr.sin_addr.s_addr = htonl(INADDR_ANY);
+    servAdr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     servAdr.sin_port = htons(PORT);
 
     {
         int opt = 1;
-        setsockopt(servSock, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+        setsockopt(servSock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&opt, sizeof(opt));
     }
 
     if (bind(servSock, (SOCKADDR*)&servAdr, sizeof(servAdr)) == SOCKET_ERROR) {
         printf("[오류] 포트 %d 바인드 실패. 이미 실행 중인 서버가 있는지 확인하세요.\n", PORT);
         closesocket(servSock);
         WSACleanup();
+        CleanupResources();
         return 1;
     }
     if (listen(servSock, 5) == SOCKET_ERROR) {
         printf("[오류] listen 실패\n");
         closesocket(servSock);
         WSACleanup();
+        CleanupResources();
         return 1;
     }
 
-    printf("[성공] 서버 준비 완료. 포트: %d\n", PORT);
-    printf("[정보] 범죄 지역 %d개, 전국 평균 범죄 %.1f건, 평균 담당 인구 %.1f명\n",
-        gRegionCount, gNationalAvgCrime, gNationalAvgPeoplePerOfficer);
+    printf("[성공] 서버 준비 완료. 127.0.0.1:%d\n", PORT);
+    printf("[정보] 국내 범죄 통계지역 %d개, 평균 범죄 %.1f건, 평균 담당 인구 %.1f명, 관서 %d곳\n",
+        gDomesticRegionCount, gNationalAvgCrime, gNationalAvgPeoplePerOfficer, gStationCount);
 
     while (1) {
         SOCKADDR_IN clntAdr;
         int clntAdrSize = sizeof(clntAdr);
         SOCKET clntSock = accept(servSock, (SOCKADDR*)&clntAdr, &clntAdrSize);
         ClientNode* node;
-        SOCKET* sockPtr;
+        uintptr_t thread;
 
         if (clntSock == INVALID_SOCKET) continue;
 
         node = (ClientNode*)calloc(1, sizeof(ClientNode));
-        sockPtr = (SOCKET*)malloc(sizeof(SOCKET));
-        if (!node || !sockPtr) {
-            free(node);
-            free(sockPtr);
+        if (!node) {
             closesocket(clntSock);
             continue;
         }
 
         node->sock = clntSock;
-        strcpy(node->id, "guest");
-
         WaitForSingleObject(gMutex, INFINITE);
+        if (gClientCount >= MAX_CLIENTS) {
+            ReleaseMutex(gMutex);
+            closesocket(clntSock);
+            free(node);
+            continue;
+        }
         node->next = gClients;
         gClients = node;
+        gClientCount++;
         ReleaseMutex(gMutex);
 
         printf("[연결] 클라이언트 접속: %s\n", inet_ntoa(clntAdr.sin_addr));
 
-        *sockPtr = clntSock;
-        _beginthreadex(NULL, 0, ClientHandler, sockPtr, 0, NULL);
+        thread = _beginthreadex(NULL, 0, ClientHandler, node, 0, NULL);
+        if (thread) CloseHandle((HANDLE)thread);
+        else RemoveClient(node);
     }
-
-    CleanupResources();
-    closesocket(servSock);
-    WSACleanup();
-    CloseHandle(gMutex);
-    return 0;
 }
 
 // [클라이언트 스레드 루틴] 한 클라이언트의 패킷 수신과 연결 종료 정리를 맡는 함수
 static unsigned WINAPI ClientHandler(void* arg) {
-    SOCKET sock = *((SOCKET*)arg);
+    ClientNode* client = arg;
     PacketHeader hdr;
     char payload[BIG_BUF_SIZE];
-    ClientNode* curr;
-    ClientNode* prev;
 
-    free(arg);
-
-    while (RecvPacket(sock, &hdr, payload, sizeof(payload)) == 0) {
-        HandleClientRequest(sock, hdr, payload);
-    }
-
-    WaitForSingleObject(gMutex, INFINITE);
-    curr = gClients;
-    prev = NULL;
-    while (curr) {
-        if (curr->sock == sock) {
-            if (prev) prev->next = curr->next;
-            else gClients = curr->next;
-            printf("[해제] 클라이언트 종료: %s\n", curr->id);
-            free(curr);
-            break;
+    while (RecvPacket(client->sock, &hdr, payload, sizeof(payload)) == 0) {
+        HandleClientRequest(client, hdr, payload);
+        if (hdr.type == PKT_LOGIN_REQ || hdr.type == PKT_REGISTER_REQ) {
+            SecureZeroMemory(payload, sizeof(payload));
         }
-        prev = curr;
-        curr = curr->next;
+    }
+    RemoveClient(client);
+    return 0;
+}
+
+static void RemoveClient(ClientNode* client) {
+    ClientNode** link;
+    WaitForSingleObject(gMutex, INFINITE);
+    link = &gClients;
+    while (*link && *link != client) link = &(*link)->next;
+    if (*link) {
+        *link = client->next;
+        gClientCount--;
     }
     ReleaseMutex(gMutex);
-
-    closesocket(sock);
-    return 0;
+    closesocket(client->sock);
+    free(client);
 }
 
-// [줄바꿈 제거 함수] 파일이나 콘솔에서 읽은 문자열 끝의 개행 문자를 제거하는 함수
-static void TrimNewline(char* str) {
-    int len;
-    if (!str) return;
-    len = (int)strlen(str);
-    while (len > 0 && (str[len - 1] == '\n' || str[len - 1] == '\r')) {
-        str[len - 1] = '\0';
-        len--;
-    }
-}
 
-// [CSV 문자열 정리] 파일에서 읽은 BOM, 앞뒤 공백, 감싼 따옴표를 정리하는 함수
-static void CleanText(char* str) {
-    char* start;
-    char* end;
-    unsigned char* bytes;
-
-    if (!str) return;
-    bytes = (unsigned char*)str;
-    if (bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
-        memmove(str, str + 3, strlen(str + 3) + 1);
-    }
-
-    start = str;
-    while (*start && isspace((unsigned char)*start)) start++;
-    end = start + strlen(start);
-    while (end > start && isspace((unsigned char)*(end - 1))) end--;
-    *end = '\0';
-
-    if (*start == '"' && strlen(start) >= 2 && start[strlen(start) - 1] == '"') {
-        start[strlen(start) - 1] = '\0';
-        start++;
-    }
-    if (start != str) memmove(str, start, strlen(start) + 1);
-}
-
-// [문자 인코딩 변환] UTF-8 또는 시스템 기본 코드페이지 문자열을 UTF-8로 맞추는 함수
-static int ConvertBytesToUtf8(const char* src, char* out, int outSize) {
-    wchar_t wide[BIG_BUF_SIZE];
-    int wlen;
-
-    out[0] = '\0';
-    wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, src, -1, wide, BIG_BUF_SIZE);
-    if (wlen <= 0) wlen = MultiByteToWideChar(CP_ACP, 0, src, -1, wide, BIG_BUF_SIZE);
-    if (wlen <= 0) return -1;
-    return WideCharToMultiByte(CP_UTF8, 0, wide, -1, out, outSize, NULL, NULL) > 0 ? 0 : -1;
-}
-
-// [텍스트 라인 읽기] 파일에서 한 줄을 읽은 뒤 서버 내부 문자열 형식으로 정리하는 함수
-static int ReadTextLine(FILE* fp, char* out, int outSize) {
-    char raw[BIG_BUF_SIZE];
-    if (!fgets(raw, sizeof(raw), fp)) return 0;
-    if (ConvertBytesToUtf8(raw, out, outSize) != 0) {
-        strncpy(out, raw, outSize - 1);
-        out[outSize - 1] = '\0';
-    }
-    TrimNewline(out);
-    return 1;
-}
-
-// [아이디 검색 함수] 사용자 목록에서 입력한 아이디와 같은 계정을 찾는 함수
-static UserNode* FindUserById(const char* id) {
-    UserNode* curr = gUsers;
-    while (curr) {
-        if (strcmp(curr->info.id, id) == 0) return curr;
-        curr = curr->next;
-    }
-    return NULL;
-}
-
-// [계정 파일 로드] users.txt 내용을 읽어 로그인 검사용 사용자 목록을 만드는 함수
-static int LoadUserDatabase(void) {
-    FILE* fp = fopen("users.txt", "rb");
-    char line[BUF_SIZE];
-
-    if (!fp) {
-        fp = fopen("users.txt", "wb");
-        if (!fp) return -1;
-        fclose(fp);
-        return 0;
-    }
-
-    while (ReadTextLine(fp, line, sizeof(line))) {
-        UserNode* node;
-        char* id = strtok(line, "\t");
-        char* pw = strtok(NULL, "\t");
-        char* age = strtok(NULL, "\t");
-        char* region = strtok(NULL, "\t");
-        if (!id || !pw || !age) continue;
-
-        node = (UserNode*)calloc(1, sizeof(UserNode));
-        if (!node) continue;
-        strncpy(node->info.id, id, NAME_SIZE - 1);
-        strncpy(node->info.pw, pw, NAME_SIZE - 1);
-        node->info.age = atoi(age);
-        if (region) strncpy(node->info.region, region, REGION_SIZE - 1);
-        CleanText(node->info.region);
-
-        node->next = gUsers;
-        gUsers = node;
-    }
-
-    fclose(fp);
-    return 0;
-}
-
-// [신규 계정 저장] 회원가입으로 받은 사용자 정보를 users.txt 끝에 추가하는 함수
-static int AppendUserToFile(const UserInfo* user) {
-    FILE* fp = fopen("users.txt", "ab");
-    if (!fp) return -1;
-    fprintf(fp, "%s\t%s\t%d\t%s\n", user->id, user->pw, user->age, user->region);
-    fclose(fp);
-    return 0;
-}
-
-// [통계 CSV 적재] 범죄 통계와 경찰 통계 CSV를 읽어 서버 자료구조에 채우는 함수
-static int ParseCSVFiles(void) {
-    FILE* fp;
+static int LoadCrimeStatistics(DataFile* input) {
     char line[BIG_BUF_SIZE];
-    char* token;
+    char* fields[MAX_REGIONS + 2];
+    int columns = ReadCsvRow(input, line, sizeof(line), fields, MAX_REGIONS + 2);
+    int rowCount = 0;
+    int count;
     int i;
 
-    fp = fopen("CrimeStats.csv", "rb");
-    if (!fp) return -1;
-
-    if (ReadTextLine(fp, line, sizeof(line))) {
-        strtok(line, ",");
-        strtok(NULL, ",");
-        gRegionCount = 0;
-        while ((token = strtok(NULL, ",")) != NULL && gRegionCount < MAX_REGIONS) {
-            strncpy(gRegions[gRegionCount].regionName, token, REGION_SIZE - 1);
-            gRegions[gRegionCount].regionName[REGION_SIZE - 1] = '\0';
-            CleanText(gRegions[gRegionCount].regionName);
-            gRegionCount++;
+    if (columns < 3 || strcmp(fields[0], "범죄대분류") != 0 || strcmp(fields[1], "범죄중분류") != 0) {
+        return DataFileError(input, "범죄 통계 CSV 헤더가 올바르지 않습니다");
+    }
+    gRegionCount = columns - 2;
+    for (i = 0; i < gRegionCount; i++) {
+        const char* region = fields[i + 2];
+        if (!*region || strlen(region) >= sizeof(gRegions[i].regionName)) {
+            return DataFileError(input, "지역명이 비어 있거나 너무 깁니다");
         }
+        strcpy(gRegions[i].regionName, region);
     }
 
-    while (ReadTextLine(fp, line, sizeof(line))) {
+    while ((count = ReadCsvRow(input, line, sizeof(line), fields, MAX_REGIONS + 2)) > 0) {
         CrimeNode* node;
-        char* major = strtok(line, ",");
-        char* minor = strtok(NULL, ",");
-        if (!major || !minor) continue;
-
-        node = (CrimeNode*)calloc(1, sizeof(CrimeNode));
-        if (!node) continue;
-        strncpy(node->majorType, major, REGION_SIZE - 1);
-        strncpy(node->minorType, minor, REGION_SIZE - 1);
-        CleanText(node->majorType);
-        CleanText(node->minorType);
-
+        if (count != columns || rowCount >= MAX_CRIME_ROWS || !*fields[0] || !*fields[1] ||
+            strlen(fields[0]) >= REGION_SIZE || strlen(fields[1]) >= REGION_SIZE) {
+            return DataFileError(input, "범죄 유형 또는 지역 열 개수가 올바르지 않습니다");
+        }
+        node = calloc(1, sizeof(*node));
+        if (!node) return DataFileError(input, "메모리를 할당할 수 없습니다");
+        strcpy(node->majorType, fields[0]);
+        strcpy(node->minorType, fields[1]);
         for (i = 0; i < gRegionCount; i++) {
-            char* val = strtok(NULL, ",");
-            node->counts[i] = val ? atoi(val) : 0;
+            if (!ParseInteger(fields[i + 2], 0, INT_MAX, &node->counts[i])) {
+                free(node);
+                return DataFileError(input, "범죄 발생 건수는 0 이상의 정수여야 합니다");
+            }
         }
         node->next = gCrimes;
         gCrimes = node;
+        rowCount++;
     }
-    fclose(fp);
+    return count < 0 ? -1 : 0;
+}
 
-    fp = fopen("PoliceStats.csv", "rb");
-    if (!fp) return -1;
-    ReadTextLine(fp, line, sizeof(line));
+static int LoadPoliceStatistics(DataFile* input) {
+    char line[BIG_BUF_SIZE];
+    char* fields[4];
+    int count = ReadCsvRow(input, line, sizeof(line), fields, 4);
+    if (count != 4 || strcmp(fields[0], "지방청") != 0 || strcmp(fields[1], "정 원") != 0 ||
+        strcmp(fields[2], "인 구") != 0 || strcmp(fields[3], "1인당 담당인구") != 0) {
+        return DataFileError(input, "경찰 인력 CSV 헤더가 올바르지 않습니다");
+    }
 
-    while (ReadTextLine(fp, line, sizeof(line))) {
+    while ((count = ReadCsvRow(input, line, sizeof(line), fields, 4)) > 0) {
+        PoliceNode row = {0};
         PoliceNode* node;
-        char* region = strtok(line, ",");
-        char* officers = strtok(NULL, ",");
-        char* population = strtok(NULL, ",");
-        char* perOfficer = strtok(NULL, ",");
-        if (!region || !officers || !population || !perOfficer) continue;
-
-        node = (PoliceNode*)calloc(1, sizeof(PoliceNode));
-        if (!node) continue;
-        strncpy(node->regionName, region, REGION_SIZE - 1);
-        CleanText(node->regionName);
-        node->officerCount = atoi(officers);
-        node->population = atoi(population);
-        node->popPerOfficer = atoi(perOfficer);
-
-        if (node->officerCount <= 0 || node->population <= 0 || node->popPerOfficer <= 0) {
-            free(node);
-            continue;
+        if (count != 4 || !*fields[0] || strlen(fields[0]) >= sizeof(row.regionName)) {
+            return DataFileError(input, "경찰 인력 통계 열을 확인하세요");
         }
-
-        node->next = gPolice;
+        if ((strcmp(fields[0], "본 청") == 0 || strcmp(fields[0], "부속기관") == 0) &&
+            !*fields[2] && !*fields[3]) continue;
+        if (!ParseInteger(fields[1], 1, INT_MAX, &row.officerCount) ||
+            !ParseInteger(fields[2], 1, INT_MAX, &row.population) ||
+            !ParseInteger(fields[3], 1, INT_MAX, &row.popPerOfficer)) {
+            return DataFileError(input, "경찰 정원과 관할 인구는 양의 정수여야 합니다");
+        }
+        node = malloc(sizeof(*node));
+        if (!node) return DataFileError(input, "메모리를 할당할 수 없습니다");
+        strcpy(row.regionName, fields[0]);
+        row.next = gPolice;
+        *node = row;
         gPolice = node;
     }
-    fclose(fp);
+    return count < 0 ? -1 : 0;
+}
+
+static int FindStationProvince(const char* bureau) {
+    int i;
+    if (strcmp(bureau, "경기남부청") == 0 || strcmp(bureau, "경기북부청") == 0) return 9;
+    for (i = 0; i < PROVINCE_COUNT; i++) {
+        char name[64];
+        snprintf(name, sizeof(name), "%.31s청", gProvinces[i].shortName);
+        if (strcmp(name, bureau) == 0) return i + 1;
+    }
     return 0;
 }
+
+static int LoadPoliceStations(DataFile* input) {
+    char line[BIG_BUF_SIZE];
+    char* fields[6];
+    int count = ReadCsvRow(input, line, sizeof(line), fields, 6);
+    if (count != 6 || strcmp(fields[1], "시도청") != 0 || strcmp(fields[2], "경찰서") != 0 ||
+        strcmp(fields[3], "관서명") != 0 || strcmp(fields[4], "구분") != 0 || strcmp(fields[5], "주소") != 0) {
+        return DataFileError(input, "지구대·파출소 CSV 헤더가 올바르지 않습니다");
+    }
+
+    while ((count = ReadCsvRow(input, line, sizeof(line), fields, 6)) > 0) {
+        PoliceStation* station;
+        if (count != 6 || gStationCount >= MAX_STATIONS) {
+            return DataFileError(input, "지구대·파출소 CSV의 열 또는 행 개수를 확인하세요");
+        }
+        station = &gStations[gStationCount];
+        station->provinceIndex = FindStationProvince(fields[1]);
+        if (!station->provinceIndex || !*fields[2] || !*fields[3] || !*fields[5] ||
+            strlen(fields[2]) >= sizeof(station->precinct) || strlen(fields[3]) >= sizeof(station->name) ||
+            strlen(fields[5]) >= sizeof(station->address) ||
+            (strcmp(fields[4], "지구대") != 0 && strcmp(fields[4], "파출소") != 0)) {
+            return DataFileError(input, "지구대·파출소의 지역, 이름 또는 주소를 확인하세요");
+        }
+        strcpy(station->precinct, fields[2]);
+        strcpy(station->name, fields[3]);
+        strcpy(station->kind, fields[4]);
+        strcpy(station->address, fields[5]);
+        gStationCount++;
+    }
+    return count < 0 ? -1 : 0;
+}
+
+static int LoadStatistics(void) {
+    const struct {
+        const char* path;
+        int (*load)(DataFile*);
+    } sources[] = {
+        {CRIME_FILE, LoadCrimeStatistics},
+        {POLICE_FILE, LoadPoliceStatistics},
+        {STATION_FILE, LoadPoliceStations}
+    };
+    size_t i;
+    for (i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
+        DataFile input;
+        int status;
+        if (OpenDataFile(&input, sources[i].path) != 0) {
+            fprintf(stderr, "[오류] %s 파일을 열 수 없습니다. 저장소 루트에서 실행하세요.\n", sources[i].path);
+            return -1;
+        }
+        status = sources[i].load(&input);
+        fclose(input.file);
+        if (status != 0) return -1;
+    }
+    return 0;
+}
+
 
 // [초기 데이터 검증] 지역 매핑과 평균값이 정상적으로 준비됐는지 확인하는 함수
 static int ValidateLoadedData(void) {
@@ -470,8 +435,8 @@ static int ValidateLoadedData(void) {
         printf("[검증 실패] 범죄 지역 개수가 올바르지 않습니다. regionCount=%d\n", gRegionCount);
         return -1;
     }
-    if (!crime) {
-        printf("[검증 실패] 범죄 통계 행이 없습니다.\n");
+    if (!crime || !crime->next || !crime->next->next) {
+        printf("[검증 실패] Top 3 산출에는 범죄 유형이 3개 이상 필요합니다.\n");
         return -1;
     }
     if (!police) {
@@ -483,8 +448,9 @@ static int ValidateLoadedData(void) {
         return -1;
     }
 
-    for (provinceIndex = 1; provinceIndex <= (int)(sizeof(gProvinces) / sizeof(gProvinces[0])); provinceIndex++) {
+    for (provinceIndex = 1; provinceIndex <= PROVINCE_COUNT; provinceIndex++) {
         int foundCity = 0;
+        int foundStation = 0;
         int i;
         PoliceSummary summary;
 
@@ -502,6 +468,16 @@ static int ValidateLoadedData(void) {
             printf("[검증 실패] %s에 해당하는 경찰 통계가 없습니다.\n", gProvinces[provinceIndex - 1].officialName);
             return -1;
         }
+        for (i = 0; i < gStationCount; i++) {
+            if (gStations[i].provinceIndex == provinceIndex) {
+                foundStation = 1;
+                break;
+            }
+        }
+        if (!foundStation) {
+            printf("[검증 실패] %s에 해당하는 지구대·파출소가 없습니다.\n", gProvinces[provinceIndex - 1].officialName);
+            return -1;
+        }
     }
 
     printf("[검증] CSV 데이터와 지역 매핑 검증을 완료했습니다.\n");
@@ -514,14 +490,15 @@ static void CalculateAverages(void) {
     long long totalPopulation = 0;
     long long totalOfficers = 0;
     int i;
-    CrimeNode* c = gCrimes;
     PoliceNode* p = gPolice;
 
-    while (c) {
-        for (i = 0; i < gRegionCount; i++) totalCrime += c->counts[i];
-        c = c->next;
+    for (i = 0; i < gRegionCount; i++) {
+        if (ProvinceIndexFromRegion(i) > 0) {
+            totalCrime += GetRegionCrimeTotal(i);
+            gDomesticRegionCount++;
+        }
     }
-    if (gRegionCount > 0) gNationalAvgCrime = (double)totalCrime / gRegionCount;
+    if (gDomesticRegionCount > 0) gNationalAvgCrime = (double)totalCrime / gDomesticRegionCount;
 
     while (p) {
         totalPopulation += p->population;
@@ -603,7 +580,7 @@ static int RegionBelongsToProvince(int regionIndex, int provinceIndex) {
     const char* region;
     const char* prefix;
     if (regionIndex < 0 || regionIndex >= gRegionCount) return 0;
-    if (provinceIndex < 1 || provinceIndex > (int)(sizeof(gProvinces) / sizeof(gProvinces[0]))) return 0;
+    if (provinceIndex < 1 || provinceIndex > PROVINCE_COUNT) return 0;
     region = gRegions[regionIndex].regionName;
     prefix = gProvinces[provinceIndex - 1].crimePrefix;
     return strncmp(region, prefix, strlen(prefix)) == 0;
@@ -624,17 +601,13 @@ static int ResolveCityIndex(int provinceIndex, int cityNumber) {
 }
 
 // [요청 지역 해석] 클라이언트 Payload에 들어 있는 도/시와 시/군/구 번호를 분석하는 함수
-static int ResolveRegionSelection(const char* payload) {
-    char buf[BUF_SIZE];
-    char* p;
-    char* c;
-    if (!payload) return -1;
-    strncpy(buf, payload, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\0';
-    p = strtok(buf, "\t");
-    c = strtok(NULL, "\t");
-    if (!p || !c) return -1;
-    return ResolveCityIndex(atoi(p), atoi(c));
+static int ResolveRegionSelection(char* payload) {
+    char* fields[2];
+    int province;
+    int city;
+    if (!SplitFields(payload, fields, 2) || !ParseInteger(fields[0], 1, PROVINCE_COUNT, &province) ||
+        !ParseInteger(fields[1], 1, MAX_REGIONS, &city)) return -1;
+    return ResolveCityIndex(province, city);
 }
 
 // [지역 범죄 합계] 선택한 지역에서 발생한 모든 범죄 건수를 더하는 함수
@@ -651,44 +624,42 @@ static long long GetRegionCrimeTotal(int regionIndex) {
 // [경찰 통계 요약] 선택한 도/시의 경찰관 수와 인구를 합산해 대응력 계산값을 만드는 함수
 static int GetPoliceSummaryByProvince(int provinceIndex, PoliceSummary* out) {
     const ProvinceInfo* province;
+    const char* sourceName;
     PoliceNode* curr;
-    int found = 0;
-    int totalOfficers = 0;
-    int totalPopulation = 0;
 
-    if (!out || provinceIndex < 1 || provinceIndex > (int)(sizeof(gProvinces) / sizeof(gProvinces[0]))) return 0;
+    if (!out || provinceIndex < 1 || provinceIndex > PROVINCE_COUNT) return 0;
     province = &gProvinces[provinceIndex - 1];
+    sourceName = province->officialName;
+    if (provinceIndex == 8) sourceName = "세종자치시";
+    if (provinceIndex == 10) sourceName = "강원도";
+    if (provinceIndex == 13) sourceName = "전라북도";
     memset(out, 0, sizeof(*out));
-    strncpy(out->name, province->officialName, sizeof(out->name) - 1);
+    strcpy(out->name, province->officialName);
 
     curr = gPolice;
     while (curr) {
         int match = 0;
         if (provinceIndex == 9) {
-            match = strstr(curr->regionName, "경기도") != NULL;
+            match = strcmp(curr->regionName, "경기도남부") == 0 || strcmp(curr->regionName, "경기도북부") == 0;
         } else {
-            match = strstr(curr->regionName, province->officialName) != NULL ||
-                    strstr(province->officialName, curr->regionName) != NULL;
+            match = strcmp(curr->regionName, sourceName) == 0;
         }
         if (match) {
-            totalOfficers += curr->officerCount;
-            totalPopulation += curr->population;
-            found = 1;
+            out->officerCount += curr->officerCount;
+            out->population += curr->population;
         }
         curr = curr->next;
     }
 
-    if (!found || totalOfficers <= 0) return 0;
-    out->officerCount = totalOfficers;
-    out->population = totalPopulation;
-    out->popPerOfficer = totalPopulation / totalOfficers;
+    if (out->officerCount <= 0) return 0;
+    out->popPerOfficer = (double)out->population / out->officerCount;
     return 1;
 }
 
 // [상위 도시 찾기] 선택한 범죄 지역이 어느 도/시에 속하는지 인덱스로 찾는 함수
 static int ProvinceIndexFromRegion(int regionIndex) {
     int i;
-    for (i = 1; i <= (int)(sizeof(gProvinces) / sizeof(gProvinces[0])); i++) {
+    for (i = 1; i <= PROVINCE_COUNT; i++) {
         if (RegionBelongsToProvince(regionIndex, i)) return i;
     }
     return -1;
@@ -701,7 +672,7 @@ static void BuildProvinceList(char* out, int outSize) {
     used += snprintf(out + used, outSize - used,
         "도/시 단위 지역을 선택하세요.\n"
         "--------------------------------------------------\n");
-    for (i = 0; i < (int)(sizeof(gProvinces) / sizeof(gProvinces[0])); i++) {
+    for (i = 0; i < PROVINCE_COUNT; i++) {
         used += snprintf(out + used, outSize - used, "%2d. %-6s (%s)\n",
             i + 1, gProvinces[i].shortName, gProvinces[i].officialName);
         if (used >= outSize) break;
@@ -714,7 +685,7 @@ static void BuildCityList(int provinceIndex, char* out, int outSize) {
     int count = 0;
     int used = 0;
 
-    if (provinceIndex < 1 || provinceIndex > (int)(sizeof(gProvinces) / sizeof(gProvinces[0]))) {
+    if (provinceIndex < 1 || provinceIndex > PROVINCE_COUNT) {
         snprintf(out, outSize, "잘못된 도/시 번호입니다.");
         return;
     }
@@ -757,40 +728,44 @@ static void AppendFormat(char* out, int outSize, int* used, const char* fmt, ...
     if (*used >= outSize) *used = outSize - 1;
 }
 
+static int RankRegionCrimes(int regionIndex, CrimeRank* list) {
+    const CrimeNode* crime = gCrimes;
+    int count = 0;
+    while (crime && count < MAX_CRIME_ROWS) {
+        snprintf(list[count].name, sizeof(list[count].name), "%s - %s", crime->majorType, crime->minorType);
+        list[count].count = crime->counts[regionIndex];
+        count++;
+        crime = crime->next;
+    }
+    SortCrimeRanks(list, count);
+    return count;
+}
+
 // [범죄 통계 응답] 선택 지역의 범죄 현황, Top 3, 안전 등급 문장을 만드는 함수
 static void BuildCrimeAndSafety(int regionIndex, char* out, int outSize) {
     CrimeRank list[MAX_CRIME_ROWS];
-    CrimeNode* c = gCrimes;
-    int count = 0;
+    int count = RankRegionCrimes(regionIndex, list);
     int used = 0;
     int i;
     long long total = GetRegionCrimeTotal(regionIndex);
     double ratio = gNationalAvgCrime > 0 ? (double)total / gNationalAvgCrime : 0.0;
     const char* grade = "안전";
-    const char* comment = "전국 지역 평균보다 범죄 발생이 낮은 편입니다.";
-
-    while (c && count < MAX_CRIME_ROWS) {
-        snprintf(list[count].name, sizeof(list[count].name), "%s - %s", c->majorType, c->minorType);
-        list[count].count = c->counts[regionIndex];
-        count++;
-        c = c->next;
-    }
-    SortCrimeRanks(list, count);
+    const char* comment = "국내 통계지역 평균의 0.70배 미만입니다.";
 
     if (ratio >= 1.20) {
         grade = "위험";
-        comment = "전국 평균보다 범죄 발생이 높습니다. 야간 이동과 귀가 동선을 특히 주의하세요.";
+        comment = "국내 통계지역 평균의 1.20배 이상입니다.";
     } else if (ratio >= 0.70) {
         grade = "주의";
-        comment = "전국 평균과 비슷한 수준입니다. 생활 안전수칙을 꾸준히 지켜주세요.";
+        comment = "국내 통계지역 평균의 0.70배 이상~1.20배 미만입니다.";
     }
 
     AppendFormat(out, outSize, &used,
-        "\n[%s] 범죄 발생 통계 현황\n"
+        "\n[%s] 범죄 발생 통계 현황 (2025년)\n"
         "============================================================\n"
         "[요약]\n"
         "- 총 범죄 발생 건수 : %lld건\n"
-        "- 전국 지역 평균    : %.1f건\n"
+        "- 국내 통계지역 평균: %.1f건\n"
         "- 평균 대비 비율    : %.2f배\n"
         "- 범죄 안전 등급    : %s\n"
         "- 해석              : %s\n\n"
@@ -816,8 +791,8 @@ static void BuildCrimeAndSafety(int regionIndex, char* out, int outSize) {
 
     AppendText(out, outSize, &used,
         "============================================================\n"
-        "※ 등급은 공공데이터 원자료가 제공하는 공식 등급이 아니라,\n"
-        "   본 프로젝트에서 전국 평균 대비 비율로 산출한 참고 지표입니다.");
+        "출처: 경찰청 범죄 발생 지역별 통계 (2025-12-31)\n"
+        "등급은 인구를 보정하지 않은 발생 건수 기반의 프로젝트 참고 지표입니다.");
 }
 
 // [경찰 인프라 응답] 선택 도/시의 경찰관 수, 담당 인구, 대응력 판단 문장을 만드는 함수
@@ -833,24 +808,48 @@ static void BuildPoliceAndResponse(int provinceIndex, char* out, int outSize) {
 
     ratio = gNationalAvgPeoplePerOfficer > 0 ? (double)police.popPerOfficer / gNationalAvgPeoplePerOfficer : 0.0;
     status = police.popPerOfficer > gNationalAvgPeoplePerOfficer
-        ? "치안 피로도 높음(대응 지연 가능성 있음)"
-        : "치안 집중도 높음(치안 대응 여건이 비교적 양호함)";
+        ? "평균보다 담당 인구가 많음"
+        : "평균 이하의 담당 인구";
 
     snprintf(out, outSize,
         "\n[%s] 치안 인프라 통계 현황\n"
         "============================================================\n"
         "[요약]\n"
-        "- 경찰 정원                 : %d명\n"
-        "- 관할 인구                 : %d명\n"
-        "- 경찰관 1인당 담당 인구수  : %d명\n"
+        "- 경찰 정원                 : %lld명\n"
+        "- 관할 인구                 : %lld명\n"
+        "- 경찰관 1인당 담당 인구수  : %.1f명\n"
         "- 전국 평균 담당 인구수     : %.1f명\n"
         "- 평균 대비 부담 비율       : %.2f배\n"
-        "- 치안 서비스 대응력 지수   : %s\n"
+        "- 경찰 인프라 부담          : %s\n"
         "------------------------------------------------------------\n"
-        "※ 담당 인구수가 전국 평균보다 높으면 경찰관 1명의\n"
-        "   업무 부담이 상대적으로 큰 것으로 해석합니다.",
+        "출처: 경찰청 전국 시도별 경찰관 1인당 담당 인구수 현황 (2020-05-07 자료)\n"
+        "이 비율은 경찰 정원과 인구 기준이며 실제 출동시간을 측정하지 않습니다.",
         police.name, police.officerCount, police.population, police.popPerOfficer,
         gNationalAvgPeoplePerOfficer, ratio, status);
+}
+
+static void BuildStationList(int provinceIndex, const char* keyword, char* out, int outSize) {
+    int i;
+    int used = 0;
+    int matches = 0;
+
+    AppendFormat(out, outSize, &used, "[%s] 지구대·파출소 찾기\n검색어: %s\n\n",
+        gProvinces[provinceIndex - 1].officialName, *keyword ? keyword : "전체");
+    for (i = 0; i < gStationCount; i++) {
+        const PoliceStation* station = &gStations[i];
+        if (station->provinceIndex != provinceIndex ||
+            (*keyword && !strstr(station->name, keyword) && !strstr(station->address, keyword) &&
+             !strstr(station->precinct, keyword))) continue;
+        if (++matches > STATION_DISPLAY_LIMIT) continue;
+        AppendFormat(out, outSize, &used, "%2d. %s (%s, %s)\n    %s\n", matches,
+            station->name, station->kind, station->precinct, station->address);
+    }
+    if (!matches) AppendText(out, outSize, &used, "검색 결과가 없습니다. 주소나 관서명의 일부로 다시 검색하세요.\n");
+    AppendFormat(out, outSize, &used, "\n검색 결과 %d곳", matches);
+    if (matches > STATION_DISPLAY_LIMIT) {
+        AppendFormat(out, outSize, &used, " (공개 파일 순서로 처음 %d곳 표시)", STATION_DISPLAY_LIMIT);
+    }
+    AppendText(out, outSize, &used, "\n출처: 경찰청 전국 지구대 파출소 주소 현황 (2025-12-31)");
 }
 
 // [예방 가이드 선택] 대표 범죄 유형에 어울리는 생활 안전 수칙 문장을 고르는 함수
@@ -911,9 +910,7 @@ static const char* GetCrimeGuide(const char* crimeName) {
 // [실질 위험도 응답] 범죄 위험도와 치안 부담을 함께 반영한 위험도 안내를 만드는 함수
 static void BuildRiskAndGuide(int regionIndex, char* out, int outSize) {
     CrimeRank list[MAX_CRIME_ROWS];
-    CrimeNode* c = gCrimes;
     PoliceSummary police;
-    int count = 0;
     int used = 0;
     int provinceIndex = ProvinceIndexFromRegion(regionIndex);
     long long total = GetRegionCrimeTotal(regionIndex);
@@ -921,16 +918,10 @@ static void BuildRiskAndGuide(int regionIndex, char* out, int outSize) {
     double policeRatio;
     double risk;
     const char* label = "낮음";
-    const char* comment = "범죄 발생과 치안 인프라를 함께 볼 때 비교적 안정적인 편입니다.";
+    const char* comment = "프로젝트 결합 지수가 0.90 미만입니다.";
     const char* action = "기본 생활 안전수칙을 유지하고, 자주 이동하는 생활권의 위험 지점을 확인하세요.";
 
-    while (c && count < MAX_CRIME_ROWS) {
-        snprintf(list[count].name, sizeof(list[count].name), "%s - %s", c->majorType, c->minorType);
-        list[count].count = c->counts[regionIndex];
-        count++;
-        c = c->next;
-    }
-    SortCrimeRanks(list, count);
+    RankRegionCrimes(regionIndex, list);
 
     if (!GetPoliceSummaryByProvince(provinceIndex, &police)) {
         snprintf(out, outSize, "해당 지역의 도/시 경찰 인프라 정보를 찾을 수 없습니다.");
@@ -942,11 +933,11 @@ static void BuildRiskAndGuide(int regionIndex, char* out, int outSize) {
 
     if (risk >= 1.40) {
         label = "높음";
-        comment = "범죄 발생률에 비해 치안 인프라 부담이 커 최우선 주의가 필요한 지역입니다.";
+        comment = "프로젝트 결합 지수가 1.40 이상입니다.";
         action = "야간 이동 동선을 짧고 밝은 길 위주로 조정하고, 반복적으로 불안한 장소는 112 또는 지자체 안전신문고에 기록 신고하세요.";
     } else if (risk >= 0.90) {
         label = "보통";
-        comment = "일상적인 주의가 필요한 수준입니다.";
+        comment = "프로젝트 결합 지수가 0.90 이상~1.40 미만입니다.";
         action = "주요 범죄 유형에 맞춰 개인 예방수칙을 강화하고, 귀가 시간과 이동 경로를 가족이나 지인과 공유하세요.";
     }
 
@@ -955,7 +946,7 @@ static void BuildRiskAndGuide(int regionIndex, char* out, int outSize) {
         "============================================================\n"
         "[위험도 요약]\n"
         "- 지역 총 범죄 발생 건수    : %lld건\n"
-        "- 전국 지역 평균 범죄 건수  : %.1f건\n"
+        "- 국내 통계지역 평균 건수   : %.1f건\n"
         "- 범죄 비율                 : %.2f배\n"
         "- 적용 경찰 인프라 지역     : %s\n"
         "- 경찰 인프라 부담 비율     : %.2f배\n"
@@ -964,10 +955,9 @@ static void BuildRiskAndGuide(int regionIndex, char* out, int outSize) {
         "- 해석                      : %s\n"
         "------------------------------------------------------------\n"
         "[계산식]\n"
-        "실질위험도 = 지역범죄건수/전국평균범죄건수\n"
-        "           * 지역담당인구/전국평균담당인구\n"
-        "※ 범죄 통계는 시/군/구 단위, 경찰 인프라 통계는 도/시\n"
-        "   단위이므로 선택 지역의 상위 도/시 경찰 값을 적용합니다.\n"
+        "실질위험도 = 국내 통계지역 평균 대비 범죄 건수 비율 × 경찰 인프라 부담 비율\n"
+        "2025년 범죄 건수에 상위 시·도의 경찰 인력 통계(2020-05-07 공개 자료)를 적용합니다.\n"
+        "인구 보정이 없는 프로젝트 참고 지표로, 현재 위험이나 개인의 피해 확률을 예측할 수 없습니다.\n"
         "------------------------------------------------------------\n"
         "[우선 행동 안내]\n"
         "- %s\n"
@@ -1005,117 +995,105 @@ static void SendError(SOCKET sock, const char* text) {
 }
 
 // [패킷 요청 분기] 수신한 메시지 타입에 따라 로그인, 회원가입, 목록, 분석 기능을 나누어 실행하는 함수
-static void HandleClientRequest(SOCKET sock, PacketHeader hdr, char* payload) {
+static void HandleClientRequest(ClientNode* client, PacketHeader hdr, char* payload) {
+    SOCKET sock = client->sock;
     char res[BIG_BUF_SIZE];
+    int province;
 
     if (hdr.type == PKT_LOGIN_REQ) {
-        char* id = strtok(payload, "\t");
-        char* pw = strtok(NULL, "\t");
-        UserNode* user = id ? FindUserById(id) : NULL;
-
-        if (user && pw && strcmp(user->info.pw, pw) == 0) {
-            ClientNode* curr;
-            WaitForSingleObject(gMutex, INFINITE);
-            curr = gClients;
-            while (curr) {
-                if (curr->sock == sock) {
-                    strncpy(curr->id, id, NAME_SIZE - 1);
-                    break;
-                }
-                curr = curr->next;
-            }
-            ReleaseMutex(gMutex);
-            printf("[로그인] %s\n", id);
-            SendPacket(sock, PKT_LOGIN_RES, "1");
-        } else {
-            SendPacket(sock, PKT_LOGIN_RES, "0");
+        AccountResult result = ACCOUNT_NO_MATCH;
+        char* fields[2];
+        client->id[0] = '\0';
+        if (SplitFields(payload, fields, 2) && *fields[0] && *fields[1] &&
+            strlen(fields[0]) < NAME_SIZE && strlen(fields[1]) < NAME_SIZE) {
+            result = AuthenticateAccount(fields[0], fields[1]);
         }
+
+        if (result == ACCOUNT_ERROR) {
+            SendError(sock, "계정 정보를 읽을 수 없습니다.");
+            return;
+        }
+        if (result == ACCOUNT_OK) strcpy(client->id, fields[0]);
+        SendPacket(sock, PKT_LOGIN_RES, result == ACCOUNT_OK ? "1" : "0");
         return;
     }
 
     if (hdr.type == PKT_REGISTER_REQ) {
-        UserInfo user;
-        UserNode* node;
-        char* id = strtok(payload, "\t");
-        char* pw = strtok(NULL, "\t");
-        char* age = strtok(NULL, "\t");
-        char* region = strtok(NULL, "\t");
-
-        if (!id || !pw || !age || !region) {
-            SendError(sock, "회원가입 입력값이 부족합니다.");
-            return;
-        }
-        if (FindUserById(id)) {
-            SendError(sock, "이미 사용 중인 아이디입니다.");
+        char* fields[4];
+        int age;
+        AccountResult result;
+        if (!SplitFields(payload, fields, 4) || !*fields[0] || !*fields[1] || !*fields[3] ||
+            strlen(fields[0]) >= NAME_SIZE || strlen(fields[1]) >= NAME_SIZE || strlen(fields[3]) >= REGION_SIZE ||
+            !ParseInteger(fields[2], 1, 130, &age) || strpbrk(fields[0], "\r\n") || strpbrk(fields[3], "\r\n")) {
+            SendError(sock, "ID와 비밀번호는 각각 1~63바이트, 나이는 1~130, 지역명은 1~127바이트로 입력하세요.");
             return;
         }
 
-        memset(&user, 0, sizeof(user));
-        strncpy(user.id, id, NAME_SIZE - 1);
-        strncpy(user.pw, pw, NAME_SIZE - 1);
-        user.age = atoi(age);
-        strncpy(user.region, region, REGION_SIZE - 1);
-        CleanText(user.region);
+        result = RegisterAccount(fields[0], fields[1], age, fields[3]);
+        if (result == ACCOUNT_NO_MATCH) SendError(sock, "이미 사용 중인 아이디입니다.");
+        else if (result == ACCOUNT_ERROR) SendError(sock, "회원정보 저장에 실패했습니다.");
+        else SendText(sock, "계정이 등록되었습니다. 로그인해서 이용하세요.");
+        return;
+    }
 
-        if (AppendUserToFile(&user) != 0) {
-            SendError(sock, "회원정보 저장에 실패했습니다.");
+    if (hdr.type == PKT_LOGOUT_REQ) {
+        client->id[0] = '\0';
+        SendText(sock, "로그아웃되었습니다.");
+        return;
+    }
+
+    if (!client->id[0]) {
+        SendError(sock, "로그인한 후 통계를 조회할 수 있습니다.");
+        return;
+    }
+
+    switch (hdr.type) {
+        case PKT_REQ_PROVINCE_LIST:
+            BuildProvinceList(res, sizeof(res));
+            break;
+        case PKT_REQ_CITY_LIST:
+        case PKT_REQ_03_POLICE_COUNT:
+        case PKT_REQ_04_SECURITY_IDX:
+            if (!ParseInteger(payload, 1, PROVINCE_COUNT, &province)) {
+                SendError(sock, "선택한 시·도 번호가 올바르지 않습니다.");
+                return;
+            }
+            if (hdr.type == PKT_REQ_CITY_LIST) BuildCityList(province, res, sizeof(res));
+            else BuildPoliceAndResponse(province, res, sizeof(res));
+            break;
+        case PKT_REQ_01_CRIME_TOP3:
+        case PKT_REQ_02_SAFETY_GRADE:
+        case PKT_REQ_05_REAL_RISK:
+        case PKT_REQ_06_GUIDELINE: {
+            int region = ResolveRegionSelection(payload);
+            if (region < 0) {
+                SendError(sock, "선택한 시·군·구 번호가 올바르지 않습니다.");
+                return;
+            }
+            if (hdr.type == PKT_REQ_01_CRIME_TOP3 || hdr.type == PKT_REQ_02_SAFETY_GRADE) {
+                BuildCrimeAndSafety(region, res, sizeof(res));
+            } else {
+                BuildRiskAndGuide(region, res, sizeof(res));
+            }
+            break;
+        }
+        case PKT_REQ_STATION_LIST: {
+            char* fields[2];
+            if (!SplitFields(payload, fields, 2) || !ParseInteger(fields[0], 1, PROVINCE_COUNT, &province) ||
+                strlen(fields[1]) >= REGION_SIZE || strpbrk(fields[1], "\r\n")) {
+                SendError(sock, "선택한 시·도 번호 또는 검색어가 올바르지 않습니다.");
+                return;
+            }
+            BuildStationList(province, fields[1], res, sizeof(res));
+            break;
+        }
+        default:
+            SendError(sock, "지원하지 않는 요청입니다.");
             return;
-        }
-
-        node = (UserNode*)calloc(1, sizeof(UserNode));
-        if (node) {
-            node->info = user;
-            node->next = gUsers;
-            gUsers = node;
-        }
-        snprintf(res, sizeof(res), "'%s' 계정이 등록되었습니다. 로그인해서 이용하세요.", user.id);
-        SendText(sock, res);
-        return;
     }
-
-    if (hdr.type == PKT_REQ_PROVINCE_LIST) {
-        BuildProvinceList(res, sizeof(res));
-        SendText(sock, res);
-        return;
-    }
-
-    if (hdr.type == PKT_REQ_CITY_LIST) {
-        BuildCityList(atoi(payload), res, sizeof(res));
-        SendText(sock, res);
-        return;
-    }
-
-    if (hdr.type == PKT_REQ_01_CRIME_TOP3 || hdr.type == PKT_REQ_02_SAFETY_GRADE) {
-        int regionIndex = ResolveRegionSelection(payload);
-        if (regionIndex < 0) {
-            SendError(sock, "선택한 시/군/구 번호가 올바르지 않습니다.");
-            return;
-        }
-        BuildCrimeAndSafety(regionIndex, res, sizeof(res));
-        SendText(sock, res);
-        return;
-    }
-
-    if (hdr.type == PKT_REQ_03_POLICE_COUNT || hdr.type == PKT_REQ_04_SECURITY_IDX) {
-        int provinceIndex = atoi(payload);
-        BuildPoliceAndResponse(provinceIndex, res, sizeof(res));
-        SendText(sock, res);
-        return;
-    }
-
-    if (hdr.type == PKT_REQ_05_REAL_RISK || hdr.type == PKT_REQ_06_GUIDELINE) {
-        int regionIndex = ResolveRegionSelection(payload);
-        if (regionIndex < 0) {
-            SendError(sock, "선택한 시/군/구 번호가 올바르지 않습니다.");
-            return;
-        }
-        BuildRiskAndGuide(regionIndex, res, sizeof(res));
-        SendText(sock, res);
-        return;
-    }
-
-    SendError(sock, "지원하지 않는 요청입니다.");
+    SendText(sock, res);
 }
+
 
 // [서버 메모리 해제] 서버가 사용한 클라이언트, 사용자, 범죄, 경찰 통계 노드를 정리하는 함수
 static void CleanupResources(void) {
@@ -1124,11 +1102,6 @@ static void CleanupResources(void) {
         closesocket(gClients->sock);
         free(gClients);
         gClients = next;
-    }
-    while (gUsers) {
-        UserNode* next = gUsers->next;
-        free(gUsers);
-        gUsers = next;
     }
     while (gCrimes) {
         CrimeNode* next = gCrimes->next;
@@ -1140,4 +1113,6 @@ static void CleanupResources(void) {
         free(gPolice);
         gPolice = next;
     }
+    if (gMutex) CloseHandle(gMutex);
+    CloseAccounts();
 }

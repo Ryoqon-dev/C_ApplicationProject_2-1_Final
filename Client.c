@@ -14,8 +14,7 @@ static int gLoggedIn = 0;
 
 // [클라이언트 함수 선언] 화면 대기, 입력, 요청 전송, 지역 선택, 메뉴 처리를 미리 선언함
 static void PauseScreen(void);
-static void TrimNewline(char* str);
-static int GetStringInput(char* buffer, int maxSize, const char* prompt);
+static int GetStringInput(char* buffer, int maxSize, const char* prompt, int hideInput);
 static int GetIntInput(int* value, const char* prompt);
 static int RequestAndShow(PacketType type, const char* payload, int pauseAfter);
 static int RequestText(PacketType type, const char* payload, char* out, int outSize);
@@ -23,6 +22,12 @@ static int SelectProvince(void);
 static int SelectCity(int provinceIndex);
 static void ShowInitialMenu(void);
 static void ShowMainMenu(void);
+
+static void ExitClient(int status) {
+    closesocket(gSock);
+    WSACleanup();
+    exit(status);
+}
 
 // [프로그램 시작 함수] 서버 접속을 준비하고 로그인 상태에 맞는 메뉴를 반복 실행하는 함수
 int main(void) {
@@ -66,92 +71,108 @@ int main(void) {
 
 // [결과 화면 대기] 조회 결과가 바로 사라지지 않도록 엔터 입력을 기다리는 함수
 static void PauseScreen(void) {
-    char tmp[8];
-    printf("\n계속하려면 엔터를 누르세요...");
-    fgets(tmp, sizeof(tmp), stdin);
+    char line[BUF_SIZE];
+    GetStringInput(line, sizeof(line), "\n계속하려면 엔터를 누르세요... ", 0);
 }
 
-// [개행 제거 처리] fgets로 입력된 문자열 끝의 줄바꿈 문자를 지우는 함수
-static void TrimNewline(char* str) {
-    int len;
-    if (!str) return;
-    len = (int)strlen(str);
-    while (len > 0 && (str[len - 1] == '\n' || str[len - 1] == '\r')) {
-        str[len - 1] = '\0';
-        len--;
-    }
-}
-
-// [문자열 입력 함수] 아이디, 비밀번호, 지역명처럼 문장형 입력을 한 줄로 받는 함수
-static int GetStringInput(char* buffer, int maxSize, const char* prompt) {
+// Windows 콘솔에서는 유니코드로 읽고, 리디렉션 입력은 UTF-8로 처리함
+static int GetStringInput(char* buffer, int maxSize, const char* prompt, int hideInput) {
+    HANDLE console = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode;
+    int length = -1;
     printf("%s", prompt);
-    if (!fgets(buffer, maxSize, stdin)) return 0;
-    TrimNewline(buffer);
-    return (int)strlen(buffer);
+    fflush(stdout);
+
+    if (GetConsoleMode(console, &mode)) {
+        wchar_t line[BUF_SIZE];
+        DWORD read = 0;
+        DWORD total = 0;
+        BOOL success;
+        int truncated = 0;
+
+        if (hideInput) SetConsoleMode(console, mode & ~ENABLE_ECHO_INPUT);
+        do {
+            success = ReadConsoleW(console, line, BUF_SIZE - 1, &read, NULL);
+            if (!success || !read) break;
+            total += read;
+            if (total >= BUF_SIZE - 1) truncated = 1;
+        } while (line[read - 1] != L'\n');
+        if (hideInput) {
+            SetConsoleMode(console, mode);
+            putchar('\n');
+        }
+        if (!success || !read || (read <= 3 && line[0] == L'\x1a')) ExitClient(0);
+        if (!truncated) {
+            while (read && (line[read - 1] == L'\n' || line[read - 1] == L'\r')) read--;
+            line[read] = L'\0';
+            length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, line, -1,
+                buffer, maxSize, NULL, NULL) - 1;
+        }
+        if (hideInput) SecureZeroMemory(line, sizeof(line));
+    } else {
+        char line[BUF_SIZE];
+        size_t size;
+        if (!fgets(line, sizeof(line), stdin)) ExitClient(0);
+        size = strcspn(line, "\r\n");
+        if (size == sizeof(line) - 1) {
+            int ch;
+            while ((ch = getchar()) != '\n' && ch != EOF) { }
+        } else if (size < (size_t)maxSize) {
+            line[size] = '\0';
+            memcpy(buffer, line, size + 1);
+            length = (int)size;
+        }
+        if (hideInput) SecureZeroMemory(line, sizeof(line));
+    }
+    if (length < 0) {
+        buffer[0] = '\0';
+        printf("[입력 오류] 입력은 %d바이트까지 가능합니다.\n", maxSize - 1);
+    }
+    return length;
 }
 
 // [숫자 입력 함수] 메뉴 번호와 지역 번호처럼 정수 선택값을 입력받는 함수
 static int GetIntInput(int* value, const char* prompt) {
     char buf[32];
-    printf("%s", prompt);
-    if (!fgets(buf, sizeof(buf), stdin)) return 0;
-    *value = atoi(buf);
-    return 1;
+    if (GetStringInput(buf, sizeof(buf), prompt, 0) < 0) return 0;
+    if (ParseInteger(buf, 0, INT_MAX, value)) return 1;
+    printf("[입력 오류] 숫자를 입력하세요.\n");
+    return 0;
 }
 
-// [목록 요청 함수] 지역 목록처럼 화면에 바로 출력하기 전 필요한 응답 문자열을 받아오는 함수
-static int RequestText(PacketType type, const char* payload, char* out, int outSize) {
+static PacketType Request(PacketType type, const char* payload, char* out, int outSize) {
     PacketHeader hdr;
-
-    if (SendPacket(gSock, type, payload) != 0) {
-        snprintf(out, outSize, "[오류] 서버로 요청을 보내지 못했습니다.");
-        return -1;
-    }
-
-    if (RecvPacket(gSock, &hdr, out, outSize) != 0) {
+    if (SendPacket(gSock, type, payload) != 0 || RecvPacket(gSock, &hdr, out, outSize) != 0) {
         printf("\n[오류] 서버와의 연결이 끊어졌습니다.\n");
-        closesocket(gSock);
-        WSACleanup();
-        exit(1);
+        ExitClient(1);
     }
+    return hdr.type;
+}
 
-    if (hdr.type == PKT_ERROR_RES) return -1;
-    return 0;
+static int RequestText(PacketType type, const char* payload, char* out, int outSize) {
+    return Request(type, payload, out, outSize) == PKT_RES_TEXT ? 0 : -1;
 }
 
 // [기능 실행 함수] 로그인과 통계 조회 요청을 서버에 보내고 결과 문장을 화면에 출력하는 함수
 static int RequestAndShow(PacketType type, const char* payload, int pauseAfter) {
-    PacketHeader hdr;
     char res[BIG_BUF_SIZE];
+    PacketType response = Request(type, payload, res, sizeof(res));
 
-    if (SendPacket(gSock, type, payload) != 0) {
-        printf("\n[오류] 서버로 요청을 보내지 못했습니다.\n");
-        PauseScreen();
-        return -1;
-    }
-
-    if (RecvPacket(gSock, &hdr, res, sizeof(res)) != 0) {
-        printf("\n[오류] 서버와의 연결이 끊어졌습니다.\n");
-        closesocket(gSock);
-        WSACleanup();
-        exit(1);
-    }
-
-    if (hdr.type == PKT_LOGIN_RES) {
+    if (response == PKT_LOGIN_RES) {
         if (res[0] == '1') {
             gLoggedIn = 1;
             printf("\n[성공] 로그인되었습니다.\n");
         } else {
             printf("\n[실패] 아이디 또는 비밀번호가 올바르지 않습니다.\n");
         }
-    } else if (hdr.type == PKT_RES_TEXT || hdr.type == PKT_ERROR_RES) {
+    } else if (response == PKT_RES_TEXT || response == PKT_ERROR_RES) {
         printf("\n%s\n", res);
     } else {
         printf("\n[안내] 알 수 없는 서버 응답을 받았습니다.\n");
     }
 
     if (pauseAfter) PauseScreen();
-    return 0;
+    return response == PKT_ERROR_RES ? -1 : 0;
 }
 
 // [도시 선택 화면] 서버에서 도/시 목록을 받아 보여주고 선택 번호를 반환하는 함수
@@ -159,14 +180,14 @@ static int SelectProvince(void) {
     char list[BIG_BUF_SIZE];
     int provinceIndex = 0;
 
-    system("cls");
+    putchar('\n');
     if (RequestText(PKT_REQ_PROVINCE_LIST, "", list, sizeof(list)) != 0) {
         printf("\n%s\n", list);
         PauseScreen();
         return 0;
     }
     printf("%s\n", list);
-    if (!GetIntInput(&provinceIndex, "도/시 번호 선택: ")) return 0;
+    if (!GetIntInput(&provinceIndex, "시·도 번호 선택 (0 = 돌아가기): ")) return 0;
     return provinceIndex;
 }
 
@@ -177,14 +198,14 @@ static int SelectCity(int provinceIndex) {
     int cityIndex = 0;
 
     snprintf(payload, sizeof(payload), "%d", provinceIndex);
-    system("cls");
+    putchar('\n');
     if (RequestText(PKT_REQ_CITY_LIST, payload, list, sizeof(list)) != 0) {
         printf("\n%s\n", list);
         PauseScreen();
         return 0;
     }
     printf("%s\n", list);
-    if (!GetIntInput(&cityIndex, "시/군/구 번호 선택: ")) return 0;
+    if (!GetIntInput(&cityIndex, "시·군·구 번호 선택 (0 = 돌아가기): ")) return 0;
     return cityIndex;
 }
 
@@ -192,8 +213,7 @@ static int SelectCity(int provinceIndex) {
 static void ShowInitialMenu(void) {
     int menu = 0;
 
-    system("cls");
-    printf("==================================================\n");
+    printf("\n==================================================\n");
     printf("      당신의 지역은 괜찮아요?\n");
     printf("      Is it safe around where you LIVE?\n");
     printf("==================================================\n");
@@ -210,10 +230,16 @@ static void ShowInitialMenu(void) {
         char payload[BUF_SIZE];
 
         printf("\n[로그인]\n");
-        GetStringInput(id, sizeof(id), "아이디: ");
-        GetStringInput(pw, sizeof(pw), "비밀번호: ");
+        if (GetStringInput(id, sizeof(id), "아이디: ", 0) <= 0 ||
+            GetStringInput(pw, sizeof(pw), "비밀번호: ", 1) <= 0) {
+            printf("[입력 오류] 아이디와 비밀번호를 입력하세요.\n");
+            return;
+        }
         snprintf(payload, sizeof(payload), "%s\t%s", id, pw);
-        RequestAndShow(PKT_LOGIN_REQ, payload, 1);
+        SecureZeroMemory(pw, sizeof(pw));
+        RequestAndShow(PKT_LOGIN_REQ, payload, 0);
+        SecureZeroMemory(payload, sizeof(payload));
+        PauseScreen();
     } else if (menu == 2) {
         char id[NAME_SIZE] = {0};
         char pw[NAME_SIZE] = {0};
@@ -222,18 +248,23 @@ static void ShowInitialMenu(void) {
         char payload[BUF_SIZE];
 
         printf("\n[회원가입]\n");
-        GetStringInput(id, sizeof(id), "사용자 ID: ");
-        GetStringInput(pw, sizeof(pw), "사용자 PW: ");
-        GetIntInput(&age, "나이: ");
-        GetStringInput(region, sizeof(region), "거주 지역명(예: 충남 아산시): ");
+        if (GetStringInput(id, sizeof(id), "사용자 ID: ", 0) <= 0 ||
+            GetStringInput(pw, sizeof(pw), "사용자 비밀번호: ", 1) <= 0 ||
+            !GetIntInput(&age, "나이: ") || age < 1 || age > 130 ||
+            GetStringInput(region, sizeof(region), "거주 지역명 (예: 충남 아산시): ", 0) <= 0) {
+            SecureZeroMemory(pw, sizeof(pw));
+            printf("[입력 오류] 모든 항목을 입력하고 나이는 1~130으로 선택하세요.\n");
+            return;
+        }
 
         snprintf(payload, sizeof(payload), "%s\t%s\t%d\t%s", id, pw, age, region);
-        RequestAndShow(PKT_REGISTER_REQ, payload, 1);
+        SecureZeroMemory(pw, sizeof(pw));
+        RequestAndShow(PKT_REGISTER_REQ, payload, 0);
+        SecureZeroMemory(payload, sizeof(payload));
+        PauseScreen();
     } else if (menu == 3) {
         printf("\n프로그램을 종료합니다.\n");
-        closesocket(gSock);
-        WSACleanup();
-        exit(0);
+        ExitClient(0);
     } else {
         printf("\n잘못된 메뉴입니다.\n");
         PauseScreen();
@@ -244,14 +275,14 @@ static void ShowInitialMenu(void) {
 static void ShowMainMenu(void) {
     int menu = 0;
 
-    system("cls");
-    printf("==================================================\n");
+    printf("\n==================================================\n");
     printf("        지역 치안 분석 메뉴\n");
     printf("==================================================\n");
     printf(" [1] 범죄 발생 통계 현황\n");
     printf(" [2] 치안 인프라 통계 현황\n");
     printf(" [3] 실질 치안 위험도와 맞춤형 가이드라인\n");
     printf(" [4] 로그아웃\n");
+    printf(" [5] 지구대·파출소 찾기\n");
     printf("==================================================\n");
 
     if (!GetIntInput(&menu, "기능 번호 선택: ")) return;
@@ -281,9 +312,15 @@ static void ShowMainMenu(void) {
         snprintf(payload, sizeof(payload), "%d\t%d", provinceIndex, cityIndex);
         RequestAndShow(PKT_REQ_05_REAL_RISK, payload, 1);
     } else if (menu == 4) {
-        gLoggedIn = 0;
-        printf("\n로그아웃되었습니다.\n");
-        PauseScreen();
+        if (RequestAndShow(PKT_LOGOUT_REQ, "", 1) == 0) gLoggedIn = 0;
+    } else if (menu == 5) {
+        int provinceIndex = SelectProvince();
+        char keyword[REGION_SIZE];
+        char payload[REGION_SIZE + 16];
+        if (provinceIndex <= 0) return;
+        if (GetStringInput(keyword, sizeof(keyword), "주소·관서명 검색어 (엔터 = 전체): ", 0) < 0) return;
+        snprintf(payload, sizeof(payload), "%d\t%s", provinceIndex, keyword);
+        RequestAndShow(PKT_REQ_STATION_LIST, payload, 1);
     } else {
         printf("\n잘못된 메뉴입니다.\n");
         PauseScreen();

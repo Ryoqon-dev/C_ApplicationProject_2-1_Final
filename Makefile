@@ -1,39 +1,33 @@
-CC = gcc
-CFLAGS = -Wall -Wextra -std=c99
-LDFLAGS = -lws2_32
+CMAKE ?= cmake
+BUILD_DIR ?= build
+GENERATOR ?= Ninja
 
-SERVER = Server.exe
-CLIENT = Client.exe
-TARGETS = $(SERVER) $(CLIENT)
-OBJS = Server.o Client.o
+.PHONY: all configure server client clean rebuild run-server run-client test
 
-.PHONY: all server client clean rebuild run-server run-client
+all: configure
+	$(CMAKE) --build "$(BUILD_DIR)" --parallel
 
-all: $(TARGETS)
+configure:
+	$(CMAKE) -S . -B "$(BUILD_DIR)" -G "$(GENERATOR)" -DCMAKE_BUILD_TYPE=Release
 
-server: $(SERVER)
+server Server.exe: configure
+	$(CMAKE) --build "$(BUILD_DIR)" --target Server
 
-client: $(CLIENT)
-
-$(SERVER): Server.o
-	$(CC) -o $@ $^ $(LDFLAGS)
-
-$(CLIENT): Client.o
-	$(CC) -o $@ $^ $(LDFLAGS)
-
-Server.o: Server.c Common.h
-	$(CC) $(CFLAGS) -c Server.c -o $@
-
-Client.o: Client.c Common.h
-	$(CC) $(CFLAGS) -c Client.c -o $@
+client Client.exe: configure
+	$(CMAKE) --build "$(BUILD_DIR)" --target Client
 
 clean:
-	del /Q $(TARGETS) $(OBJS) 2>nul || exit 0
+	if exist "$(BUILD_DIR)\CMakeCache.txt" $(CMAKE) --build "$(BUILD_DIR)" --target clean
 
-rebuild: clean all
+rebuild:
+	$(MAKE) clean
+	$(MAKE) all
 
-run-server: $(SERVER)
-	$(SERVER)
+run-server: server
+	"$(BUILD_DIR)\bin\Server.exe"
 
-run-client: $(CLIENT)
-	$(CLIENT)
+run-client: client
+	"$(BUILD_DIR)\bin\Client.exe"
+
+test: all
+	ctest --test-dir "$(BUILD_DIR)" --output-on-failure --no-tests=error

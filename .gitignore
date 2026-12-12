@@ -1,0 +1,11 @@
+/.work/
+/build*/
+/.vs/
+/CMakeUserPresets.json
+*.exe
+*.o
+*.obj
+*.pdb
+users.txt
+accounts.sqlite3*
+__pycache__/

@@ -14,6 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdint.h>
 #include <winsock2.h>
 #include <windows.h>
 #include <process.h>
@@ -47,6 +50,8 @@ Payload 문자열은 UTF-8 기준으로 전송하며 여러 값은 탭 문자('\
     PKT_REQ_04_SECURITY_IDX: "provinceIndex"로 대응력 지수를 요청하는 메시지
     PKT_REQ_05_REAL_RISK   : "provinceIndex\tcityIndex"로 실질 위험도를 요청하는 메시지
     PKT_REQ_06_GUIDELINE   : "provinceIndex\tcityIndex"로 맞춤형 가이드라인을 요청하는 메시지
+    PKT_LOGOUT_REQ         : 빈 Payload로 현재 접속의 로그인 상태를 해제하는 메시지
+    PKT_REQ_STATION_LIST   : "provinceIndex\tkeyword"로 지구대·파출소를 검색하는 메시지
     PKT_RES_TEXT           : 서버가 정상 처리 결과 문자열을 응답하는 메시지
     PKT_ERROR_RES          : 서버가 오류 안내 문자열을 응답하는 메시지
 */
@@ -63,7 +68,9 @@ typedef enum {
     PKT_REQ_05_REAL_RISK,
     PKT_REQ_06_GUIDELINE,
     PKT_RES_TEXT,
-    PKT_ERROR_RES
+    PKT_ERROR_RES,
+    PKT_LOGOUT_REQ,
+    PKT_REQ_STATION_LIST
 } PacketType;
 
 // [패킷 헤더 구조체] 메시지 종류와 Payload 길이를 먼저 알려주는 역할
@@ -71,14 +78,6 @@ typedef struct {
     PacketType type;      // 메시지 타입을 구분하는 값
     int payload_len;      // 뒤에 이어지는 Payload 문자열 길이
 } PacketHeader;
-
-// [사용자 정보 구조체] 회원가입과 로그인에 필요한 계정 정보를 묶어 저장하는 역할
-typedef struct {
-    char id[NAME_SIZE];           // 사용자 아이디
-    char pw[NAME_SIZE];           // 사용자 비밀번호
-    int age;                      // 사용자 나이
-    char region[REGION_SIZE];     // 사용자 거주 지역명
-} UserInfo;
 
 // [범죄 통계 노드] 범죄 유형 하나와 지역별 발생 건수를 연결 리스트로 관리하는 역할
 typedef struct CrimeNode {
@@ -104,14 +103,34 @@ typedef struct ClientNode {
     struct ClientNode* next;      // 다음 클라이언트 노드 주소
 } ClientNode;
 
-// [지역명 매핑 구조체] 사용자 입력 지역명과 CSV 기준 공식 지역명을 연결하는 역할
-typedef struct {
-    char inputName[REGION_SIZE];      // 사용자가 입력한 지역명
-    char officialName[REGION_SIZE];   // CSV 데이터와 비교할 공식 지역명
-} RegionMapping;
+static inline int ParseInteger(const char* text, int minimum, int maximum, int* result) {
+    char* end;
+    long value;
+
+    errno = 0;
+    value = strtol(text, &end, 10);
+    if (end == text || errno == ERANGE || value < minimum || value > maximum) return 0;
+    while (isspace((unsigned char)*end)) end++;
+    if (*end) return 0;
+    *result = (int)value;
+    return 1;
+}
+
+static inline int SplitFields(char* text, char** fields, int count) {
+    int i;
+    for (i = 0; i < count - 1; i++) {
+        char* separator = strchr(text, '\t');
+        if (!separator) return 0;
+        *separator = '\0';
+        fields[i] = text;
+        text = separator + 1;
+    }
+    fields[i] = text;
+    return strchr(text, '\t') == NULL;
+}
 
 // [전체 바이트 송신] 지정한 길이의 데이터가 모두 보내질 때까지 send를 반복하는 함수
-static int SendAll(SOCKET sock, const char* data, int len) {
+static inline int SendAll(SOCKET sock, const char* data, int len) {
     int sent = 0;
     while (sent < len) {
         int ret = send(sock, data + sent, len - sent, 0);
@@ -122,7 +141,7 @@ static int SendAll(SOCKET sock, const char* data, int len) {
 }
 
 // [전체 바이트 수신] 지정한 길이의 데이터가 모두 들어올 때까지 recv를 반복하는 함수
-static int RecvAll(SOCKET sock, char* data, int len) {
+static inline int RecvAll(SOCKET sock, char* data, int len) {
     int received = 0;
     while (received < len) {
         int ret = recv(sock, data + received, len - received, 0);
@@ -133,7 +152,7 @@ static int RecvAll(SOCKET sock, char* data, int len) {
 }
 
 // [패킷 조립 송신] PacketHeader와 Payload를 순서대로 묶어 전송하는 함수
-static int SendPacket(SOCKET sock, PacketType type, const char* payload) {
+static inline int SendPacket(SOCKET sock, PacketType type, const char* payload) {
     PacketHeader hdr;
     hdr.type = type;
     hdr.payload_len = payload ? (int)strlen(payload) : 0;
@@ -144,12 +163,13 @@ static int SendPacket(SOCKET sock, PacketType type, const char* payload) {
 }
 
 // [패킷 해석 수신] PacketHeader를 먼저 읽고 payload_len만큼 Payload를 받아오는 함수
-static int RecvPacket(SOCKET sock, PacketHeader* hdr, char* payload, int payloadCap) {
+static inline int RecvPacket(SOCKET sock, PacketHeader* hdr, char* payload, int payloadCap) {
     if (RecvAll(sock, (char*)hdr, sizeof(*hdr)) != 0) return -1;
     if (hdr->payload_len < 0 || hdr->payload_len >= payloadCap) return -1;
 
     if (hdr->payload_len > 0) {
         if (RecvAll(sock, payload, hdr->payload_len) != 0) return -1;
+        if (memchr(payload, '\0', (size_t)hdr->payload_len)) return -1;
         payload[hdr->payload_len] = '\0';
     } else {
         payload[0] = '\0';
